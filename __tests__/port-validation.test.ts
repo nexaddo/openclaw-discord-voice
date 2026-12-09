@@ -118,7 +118,7 @@ describe('Fix 2c: Port Validation in Deploy', () => {
 
     it('should reject non-numeric port', () => {
       const invalidPort = 'abc';
-      expect(isNaN(Number(invalidPort))).toBe(true);
+      expect(Number.isNaN(Number(invalidPort))).toBe(true);
     });
 
     it('should only allow ports 1024-65535', () => {

@@ -20,11 +20,8 @@ describe('Fix 2d: Dockerfile Dist Validation', () => {
     });
 
     it('should define expected dist structure', () => {
-      const expectedFiles = [
-        'index.js',
-        'server.js',
-      ];
-      
+      const expectedFiles = ['index.js', 'server.js'];
+
       for (const file of expectedFiles) {
         expect(file).toBeTruthy();
       }
@@ -55,17 +52,16 @@ describe('Fix 2d: Dockerfile Dist Validation', () => {
     it('should have dist validation in Dockerfile', () => {
       const dockerfilePath = path.resolve('./Dockerfile');
       const dockerfileContent = fs.readFileSync(dockerfilePath, 'utf-8');
-      
+
       // Check if Dockerfile contains validation logic or COPY commands
-      const hasDistValidation = dockerfileContent.includes('dist') || 
-                               dockerfileContent.includes('COPY');
+      const hasDistValidation = dockerfileContent.includes('dist') || dockerfileContent.includes('COPY');
       expect(hasDistValidation).toBe(true);
     });
 
     it('should have COPY dist command', () => {
       const dockerfilePath = path.resolve('./Dockerfile');
       const dockerfileContent = fs.readFileSync(dockerfilePath, 'utf-8');
-      
+
       expect(dockerfileContent).toContain('COPY');
       expect(dockerfileContent).toContain('dist');
     });
@@ -73,10 +69,10 @@ describe('Fix 2d: Dockerfile Dist Validation', () => {
     it('should specify node_modules and package.json in COPY', () => {
       const dockerfilePath = path.resolve('./Dockerfile');
       const dockerfileContent = fs.readFileSync(dockerfilePath, 'utf-8');
-      
+
       const hasPackageJson = dockerfileContent.includes('package');
       const hasNodeModules = dockerfileContent.includes('node_modules');
-      
+
       expect(hasPackageJson).toBe(true);
       expect(hasNodeModules).toBe(true);
     });
@@ -90,22 +86,14 @@ describe('Fix 2d: Dockerfile Dist Validation', () => {
     });
 
     it('should specify missing file scenarios', () => {
-      const scenarios = [
-        'dist/ directory missing',
-        'dist/ is empty',
-        'dist/index.js not found',
-      ];
-      
+      const scenarios = ['dist/ directory missing', 'dist/ is empty', 'dist/index.js not found'];
+
       expect(scenarios.length).toBeGreaterThan(0);
     });
 
     it('should have meaningful log messages', () => {
-      const logMessages = [
-        'Validating dist/ directory',
-        'Checking dist/ contents',
-        'Verifying required files',
-      ];
-      
+      const logMessages = ['Validating dist/ directory', 'Checking dist/ contents', 'Verifying required files'];
+
       expect(logMessages.length).toBeGreaterThan(0);
     });
   });
@@ -116,7 +104,7 @@ describe('Fix 2d: Dockerfile Dist Validation', () => {
         'index.js': true,
         'server.js': true,
       };
-      
+
       for (const [file, required] of Object.entries(criticalFiles)) {
         expect(required).toBe(true);
       }
@@ -125,19 +113,15 @@ describe('Fix 2d: Dockerfile Dist Validation', () => {
     it('should validate JavaScript file extensions', () => {
       const jsPattern = /\.js$/;
       const testFiles = ['index.js', 'server.js', 'utils.js'];
-      
+
       for (const file of testFiles) {
         expect(file).toMatch(jsPattern);
       }
     });
 
     it('should detect dist content from file list', () => {
-      const distContent = [
-        'index.js',
-        'server.js',
-        'plugins/discord-plugin/src/index.js',
-      ];
-      
+      const distContent = ['index.js', 'server.js', 'plugins/discord-plugin/src/index.js'];
+
       expect(distContent.length).toBeGreaterThan(0);
     });
   });

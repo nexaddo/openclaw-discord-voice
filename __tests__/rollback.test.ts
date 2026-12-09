@@ -26,11 +26,18 @@ describe('Fix 1a: Rollback Mechanism', () => {
       const currentSHA = 'sha256:abc123def456';
       const rollbackFile = path.join(TEST_DIR, ROLLBACK_IMAGE_FILE);
 
-      fs.writeFileSync(rollbackFile, JSON.stringify({
-        current: currentSHA,
-        previous: null,
-        timestamp: new Date().toISOString(),
-      }, null, 2));
+      fs.writeFileSync(
+        rollbackFile,
+        JSON.stringify(
+          {
+            current: currentSHA,
+            previous: null,
+            timestamp: new Date().toISOString(),
+          },
+          null,
+          2,
+        ),
+      );
 
       expect(fs.existsSync(rollbackFile)).toBe(true);
       const content = JSON.parse(fs.readFileSync(rollbackFile, 'utf-8'));
@@ -43,19 +50,33 @@ describe('Fix 1a: Rollback Mechanism', () => {
       const newSHA = 'sha256:xyz789uvw012';
 
       // First write
-      fs.writeFileSync(rollbackFile, JSON.stringify({
-        current: oldSHA,
-        previous: null,
-        timestamp: new Date().toISOString(),
-      }, null, 2));
+      fs.writeFileSync(
+        rollbackFile,
+        JSON.stringify(
+          {
+            current: oldSHA,
+            previous: null,
+            timestamp: new Date().toISOString(),
+          },
+          null,
+          2,
+        ),
+      );
 
       // Update to new SHA (rotate)
       const current = JSON.parse(fs.readFileSync(rollbackFile, 'utf-8'));
-      fs.writeFileSync(rollbackFile, JSON.stringify({
-        current: newSHA,
-        previous: current.current,
-        timestamp: new Date().toISOString(),
-      }, null, 2));
+      fs.writeFileSync(
+        rollbackFile,
+        JSON.stringify(
+          {
+            current: newSHA,
+            previous: current.current,
+            timestamp: new Date().toISOString(),
+          },
+          null,
+          2,
+        ),
+      );
 
       const updated = JSON.parse(fs.readFileSync(rollbackFile, 'utf-8'));
       expect(updated.current).toBe(newSHA);
@@ -82,11 +103,18 @@ describe('Fix 1a: Rollback Mechanism', () => {
       const rollbackFile = path.join(TEST_DIR, ROLLBACK_IMAGE_FILE);
 
       // Scenario 1: No previous image
-      fs.writeFileSync(rollbackFile, JSON.stringify({
-        current: 'sha256:abc123',
-        previous: null,
-        timestamp: new Date().toISOString(),
-      }, null, 2));
+      fs.writeFileSync(
+        rollbackFile,
+        JSON.stringify(
+          {
+            current: 'sha256:abc123',
+            previous: null,
+            timestamp: new Date().toISOString(),
+          },
+          null,
+          2,
+        ),
+      );
 
       const content = JSON.parse(fs.readFileSync(rollbackFile, 'utf-8'));
       expect(content.previous).toBeNull();
@@ -103,22 +131,36 @@ describe('Fix 1a: Rollback Mechanism', () => {
       const rollbackFile = path.join(TEST_DIR, ROLLBACK_IMAGE_FILE);
 
       // Setup: current and previous exist
-      fs.writeFileSync(rollbackFile, JSON.stringify({
-        current: 'sha256:current123',
-        previous: 'sha256:previous456',
-        timestamp: new Date().toISOString(),
-      }, null, 2));
+      fs.writeFileSync(
+        rollbackFile,
+        JSON.stringify(
+          {
+            current: 'sha256:current123',
+            previous: 'sha256:previous456',
+            timestamp: new Date().toISOString(),
+          },
+          null,
+          2,
+        ),
+      );
 
       const before = JSON.parse(fs.readFileSync(rollbackFile, 'utf-8'));
       const currentBefore = before.current;
       const previousBefore = before.previous;
 
       // Simulate rollback: swap them
-      fs.writeFileSync(rollbackFile, JSON.stringify({
-        current: previousBefore,
-        previous: currentBefore,
-        timestamp: new Date().toISOString(),
-      }, null, 2));
+      fs.writeFileSync(
+        rollbackFile,
+        JSON.stringify(
+          {
+            current: previousBefore,
+            previous: currentBefore,
+            timestamp: new Date().toISOString(),
+          },
+          null,
+          2,
+        ),
+      );
 
       const after = JSON.parse(fs.readFileSync(rollbackFile, 'utf-8'));
       expect(after.current).toBe(previousBefore);
@@ -199,7 +241,7 @@ describe('Fix 1a: Rollback Mechanism', () => {
       }
 
       // Find first successful health check
-      const successAttempt = attempts.find(a => a.status === 'healthy');
+      const successAttempt = attempts.find((a) => a.status === 'healthy');
       expect(successAttempt).toBeDefined();
       expect(successAttempt?.attempt).toBe(3);
     });
@@ -240,7 +282,7 @@ describe('Fix 1a: Rollback Mechanism', () => {
       // Simulate long-running operation
       const duration = 35000; // 35 seconds
 
-      const timedOut = (Date.now() - startTime) > ROLLBACK_TIMEOUT;
+      const timedOut = Date.now() - startTime > ROLLBACK_TIMEOUT;
 
       // If we had actually waited, this would be true
       if (duration > ROLLBACK_TIMEOUT) {
@@ -326,16 +368,23 @@ describe('Fix 1a: Rollback Mechanism', () => {
     it('should preserve rollback state on failure', () => {
       const rollbackFile = path.join(TEST_DIR, ROLLBACK_IMAGE_FILE);
 
-      fs.writeFileSync(rollbackFile, JSON.stringify({
-        current: 'sha256:broken123',
-        previous: 'sha256:stable456',
-        lastRollback: {
-          timestamp: new Date().toISOString(),
-          status: 'failed',
-          error: 'Health check timeout',
-        },
-        timestamp: new Date().toISOString(),
-      }, null, 2));
+      fs.writeFileSync(
+        rollbackFile,
+        JSON.stringify(
+          {
+            current: 'sha256:broken123',
+            previous: 'sha256:stable456',
+            lastRollback: {
+              timestamp: new Date().toISOString(),
+              status: 'failed',
+              error: 'Health check timeout',
+            },
+            timestamp: new Date().toISOString(),
+          },
+          null,
+          2,
+        ),
+      );
 
       const content = JSON.parse(fs.readFileSync(rollbackFile, 'utf-8'));
       expect(content.lastRollback.status).toBe('failed');

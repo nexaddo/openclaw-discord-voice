@@ -38,14 +38,14 @@ describe('Fix 2a: Health Check Optimization', () => {
           }
         });
         testServer.listen(TEST_PORT, resolve);
-      })
+      }),
   );
 
   afterAll(
     () =>
       new Promise<void>((resolve) => {
         testServer.close(resolve);
-      })
+      }),
   );
 
   describe('HC-OPT-001: Health check endpoint returns 200', () => {
@@ -76,33 +76,25 @@ describe('Fix 2a: Health Check Optimization', () => {
   });
 
   describe('HC-OPT-002: Timeout handling (5 seconds max)', () => {
-    it(
-      'should timeout after 5 seconds on slow endpoint',
-      async () => {
-        const startTime = Date.now();
-        const result = await new Promise<{ timedOut: boolean; duration: number }>((resolve) => {
-          const req = http.get(
-            `${BASE_URL}/health-slow`,
-            { timeout: 5000 },
-            (res) => {
-              resolve({ timedOut: false, duration: Date.now() - startTime });
-            }
-          );
-          req.on('timeout', () => {
-            req.destroy();
-            resolve({ timedOut: true, duration: Date.now() - startTime });
-          });
-          req.on('error', () => {
-            resolve({ timedOut: true, duration: Date.now() - startTime });
-          });
+    it('should timeout after 5 seconds on slow endpoint', async () => {
+      const startTime = Date.now();
+      const result = await new Promise<{ timedOut: boolean; duration: number }>((resolve) => {
+        const req = http.get(`${BASE_URL}/health-slow`, { timeout: 5000 }, (res) => {
+          resolve({ timedOut: false, duration: Date.now() - startTime });
         });
+        req.on('timeout', () => {
+          req.destroy();
+          resolve({ timedOut: true, duration: Date.now() - startTime });
+        });
+        req.on('error', () => {
+          resolve({ timedOut: true, duration: Date.now() - startTime });
+        });
+      });
 
-        expect(result.timedOut).toBe(true);
-        expect(result.duration).toBeLessThan(6000);
-        expect(result.duration).toBeGreaterThanOrEqual(5000);
-      },
-      15000
-    );
+      expect(result.timedOut).toBe(true);
+      expect(result.duration).toBeLessThan(6000);
+      expect(result.duration).toBeGreaterThanOrEqual(5000);
+    }, 15000);
 
     it('should complete successfully if response is faster than 5 seconds', async () => {
       const result = await new Promise<{ success: boolean; duration: number }>((resolve) => {

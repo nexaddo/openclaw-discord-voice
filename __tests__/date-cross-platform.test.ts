@@ -30,7 +30,7 @@ describe('Fix 2f: Cross-Platform Date Fix', () => {
 
     it('should support ISO 8601 format', () => {
       // date -u +'%Y-%m-%dT%H:%M:%SZ' is portable
-      const format = '-u +\'%Y-%m-%dT%H:%M:%SZ\'';
+      const format = "-u +'%Y-%m-%dT%H:%M:%SZ'";
       expect(format).toContain('Y');
       expect(format).toContain('m');
       expect(format).toContain('d');
@@ -141,14 +141,14 @@ describe('Fix 2f: Cross-Platform Date Fix', () => {
 
     it('should support ISO format for logging', () => {
       // Portable ISO format
-      const isoCmd = 'date -u +\'%Y-%m-%dT%H:%M:%SZ\'';
+      const isoCmd = "date -u +'%Y-%m-%dT%H:%M:%SZ'";
       expect(isoCmd).toContain('T');
       expect(isoCmd).toContain('Z');
     });
 
     it('should have fallback gdate support', () => {
       // Portable fallback
-      const fallbackCmd = 'gdate -u +\'%Y-%m-%dT%H:%M:%SZ\' 2>/dev/null || date -u +\'%Y-%m-%dT%H:%M:%SZ\'';
+      const fallbackCmd = "gdate -u +'%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u +'%Y-%m-%dT%H:%M:%SZ'";
       expect(fallbackCmd).toContain('gdate');
       expect(fallbackCmd).toContain('date');
     });

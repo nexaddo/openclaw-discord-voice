@@ -12,7 +12,7 @@ Real-time voice chat integration for OpenClaw, enabling voice conversations with
 
 ## Status
 
-🚧 **In Development** - Following 8-phase implementation plan
+🚧 **In Development** - Working toward a live Discord voice pilot
 
 ## Architecture
 
@@ -29,12 +29,12 @@ This project uses a multi-agent development approach:
 - **Implementation Agent** (Haiku 4.5): TDD-based development
 - **Code Review Agent** (Gemma3): Quality assurance
 
-See `PLAN.md` for detailed implementation phases.
+See the [implementation plan](docs/implementation-plan.md) for the remaining work and release criteria.
 
 ## Requirements
 
 - OpenClaw 2026.2.2+
-- Node.js 22+
+- Node.js 22.12+
 - Discord.js with voice support
 - OpenAI API key (Whisper)
 - ElevenLabs API key
