@@ -1,46 +1,23 @@
-# Stage 1: Build
-FROM node:18-alpine AS builder
+FROM node:22-alpine AS builder
 WORKDIR /build
 
-# Install build dependencies
-RUN apk add --no-cache python3 make g++
-
 COPY package*.json ./
-RUN npm ci --only=production && npm run build
+RUN npm ci
 
-# Fix 2d: Validate dist/ directory was created successfully
-RUN if [ ! -d dist ]; then \
-      echo "ERROR: dist/ directory not found after build" && \
-      exit 1; \
-    fi && \
-    echo "✓ dist/ directory found" && \
-    FILE_COUNT=$(find dist -type f | wc -l) && \
-    echo "✓ dist/ contains $FILE_COUNT files" && \
-    if [ "$FILE_COUNT" -lt 5 ]; then \
-      echo "ERROR: dist/ directory appears to be empty or incomplete" && \
-      exit 1; \
-    fi && \
-    JS_COUNT=$(find dist -name "*.js" | wc -l) && \
-    echo "✓ dist/ contains $JS_COUNT JavaScript files"
+COPY tsconfig.json ./
+COPY plugins/ ./plugins/
+COPY src/ ./src/
+RUN npm run build && test -s dist/src/main.mjs && npm prune --omit=dev
 
-# Stage 2: Runtime
-FROM node:18-alpine
+FROM node:22-alpine
 WORKDIR /app
+ENV NODE_ENV=production PORT=3000
 
-# Security: Create non-root user
-RUN addgroup -g 1001 -S nodejs && \
-    adduser -S nodejs -u 1001
+COPY --from=builder --chown=node:node /build/dist ./dist
+COPY --from=builder --chown=node:node /build/node_modules ./node_modules
+COPY --from=builder --chown=node:node /build/package*.json ./
 
-# Copy build artifacts
-COPY --from=builder --chown=nodejs:nodejs /build/dist ./dist
-COPY --from=builder --chown=nodejs:nodejs /build/node_modules ./node_modules
-COPY --from=builder --chown=nodejs:nodejs /build/package*.json ./
-
-USER nodejs
-
-EXPOSE 3000 9090
-
-HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
-  CMD node -e "require('http').get('http://localhost:3000/health', (r) => {if (r.statusCode !== 200) throw new Error(r.statusCode)})"
-
-CMD ["node", "dist/index.js"]
+USER node
+EXPOSE 3000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["node", "-e", "fetch('http://127.0.0.1:' + process.env.PORT + '/health?detail=0', { signal: AbortSignal.timeout(4000) }).then(response => { if (response.status !== 200) process.exitCode = 1; }).catch(() => { process.exitCode = 1; });"]
+CMD ["node", "dist/src/main.mjs"]

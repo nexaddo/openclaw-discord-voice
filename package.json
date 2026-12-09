@@ -7,12 +7,12 @@
   "scripts": {
     "lint": "eslint . --ext .ts,.tsx",
     "lint:fix": "eslint . --ext .ts,.tsx --fix",
-    "format": "prettier --write \"**/*.{ts,tsx,json,md}\"",
-    "format:check": "prettier --check \"**/*.{ts,tsx,json,md}\"",
+    "format": "prettier --write \"**/*.{ts,tsx,mts,json,md}\"",
+    "format:check": "prettier --check \"**/*.{ts,tsx,mts,json,md}\"",
     "build": "tsc",
-    "test": "vitest run --reporter=verbose --no-coverage",
-    "test:coverage": "vitest run --coverage",
-    "test:watch": "vitest watch",
+    "test": "vitest run --reporter=verbose --no-coverage --exclude '**/dist/**'",
+    "test:coverage": "vitest run --coverage --coverage.thresholds.lines=74 --exclude '**/dist/**'",
+    "test:watch": "vitest watch --exclude '**/dist/**'",
     "clean": "rm -rf dist coverage"
   },
   "keywords": [
@@ -44,5 +44,8 @@
     "prettier": "^3.8.1",
     "ts-jest": "^29.4.6",
     "vitest": "^4.0.18"
+  },
+  "dependencies": {
+    "@discordjs/voice": "^0.19.2"
   }
 }

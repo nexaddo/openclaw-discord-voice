@@ -1,7 +1,7 @@
-import express, { Express, Request, Response } from 'express';
-import { createServer } from 'http';
-import os from 'os';
-import { DiscordPlugin } from '../plugins/discord-plugin/src/index.js';
+import { createServer } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import os from 'node:os';
+import type { DiscordPlugin } from '../plugins/discord-plugin/src/index.js';
 
 // Fix 2e: Type definitions to replace `any`
 interface HealthCheckResult {
@@ -9,8 +9,8 @@ interface HealthCheckResult {
   timestamp: string;
   uptime_seconds: number;
   checks: {
-    database: 'ok' | 'error';
-    discord_api: 'ok' | 'error';
+    database: 'ok' | 'error' | 'unknown';
+    discord_api: 'ok' | 'error' | 'unknown';
     discord_bot: 'connected' | 'disconnected';
     memory_usage_percent: number;
     cpu_usage_percent: number;
@@ -47,7 +47,7 @@ class MetricsCache {
 
   constructor() {
     this.cache = new Map();
-    this.startCleanupInterval();
+    this.start();
   }
 
   addMetric(key: string, value: number): void {
@@ -127,7 +127,8 @@ class MetricsCache {
     }
   }
 
-  private startCleanupInterval(): void {
+  start(): void {
+    if (this.cleanupTimer) return;
     this.cleanupTimer = setInterval(() => {
       this.cleanup();
     }, this.CLEANUP_INTERVAL_MS);
@@ -140,6 +141,7 @@ class MetricsCache {
   stop(): void {
     if (this.cleanupTimer) {
       clearInterval(this.cleanupTimer);
+      this.cleanupTimer = undefined;
     }
   }
 
@@ -152,108 +154,74 @@ class MetricsCache {
   }
 }
 
+const durationBuckets = [0.5, 1, 2, 5];
+
+function sendJson(response: ServerResponse, status: number, data: object): void {
+  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(data));
+}
+
 class VoiceServer {
-  private app: Express;
-  private port: number;
-  private startTime: number;
-  private metricsData: {
-    discord_voice_connect_total: MetricsCache;
-    pipeline_active_sessions: MetricsCache;
-    pipeline_request_duration_seconds: MetricsCache;
-  };
-  // Fix 2e: Type discord plugin properly instead of using `any`
-  private discordPlugin: DiscordPlugin | null;
+  private readonly server = createServer((request, response) => this.handleRequest(request, response));
+  private startTime = Date.now();
+  private starting?: Promise<void>;
+  private stopping?: Promise<void>;
+  private readonly connections = new MetricsCache();
+  private readonly sessions = new MetricsCache();
+  private readonly durationCounts = durationBuckets.map(() => 0);
+  private durationCount = 0;
+  private durationSum = 0;
+  private discordPlugin: DiscordPlugin | null = null;
+  private readonly port: number;
+  private readonly host: string;
 
-  constructor(port: number = 3000) {
-    this.app = express();
+  constructor(port = 3000, host = '0.0.0.0') {
+    if (!Number.isInteger(port) || port < 0 || port > 65535) {
+      throw new RangeError('Port must be an integer between 0 and 65535');
+    }
     this.port = port;
-    this.startTime = Date.now();
-    this.discordPlugin = null;
-    this.metricsData = {
-      discord_voice_connect_total: new MetricsCache(),
-      pipeline_active_sessions: new MetricsCache(),
-      pipeline_request_duration_seconds: new MetricsCache(),
-    };
+    this.host = host;
   }
 
-  /**
-   * Initialize middleware and routes
-   */
-  private setupMiddleware(): void {
-    this.app.use(express.json());
-    this.app.use(express.urlencoded({ extended: true }));
-
-    // Request logging
-    this.app.use((req: Request, res: Response, next) => {
-      const start = Date.now();
-      res.on('finish', () => {
-        const duration = Date.now() - start;
-        console.log(`[${new Date().toISOString()}] ${req.method} ${req.path} ${res.statusCode} ${duration}ms`);
-      });
-      next();
-    });
+  get listeningPort(): number | undefined {
+    const address = this.server.address();
+    return address && typeof address === 'object' ? address.port : undefined;
   }
 
-  /**
-   * Setup health check endpoint
-   * Fix 2a: Lightweight health endpoint with optional JSON detail
-   * - Default: minimal response (plain text "OK")
-   * - With ?detail=1: full JSON status
-   */
-  private setupHealthCheck(): void {
-    this.app.get('/health', (req: Request, res: Response) => {
-      // Check if detail is requested
-      const wantDetail = req.query.detail === '1' || req.query.detail === 'true';
-      
-      if (!wantDetail) {
-        // Lightweight response: just text status
-        res.status(200).set('Content-Type', 'text/plain').send('OK');
-      } else {
-        // Full health check response
-        const healthCheck = this.getHealthStatus();
-        const statusCode = healthCheck.status === 'unhealthy' ? 503 : 200;
-        res.status(statusCode).json(healthCheck);
-      }
-    });
-  }
-
-  /**
-   * Setup metrics endpoint
-   */
-  private setupMetrics(): void {
-    this.app.get('/metrics', (req: Request, res: Response) => {
-      const metricsText = this.formatMetrics();
-      res.setHeader('Content-Type', 'text/plain; version=0.0.4');
-      res.status(200).send(metricsText);
-    });
-  }
-
-  /**
-   * Setup readiness probe
-   */
-  private setupReadiness(): void {
-    this.app.get('/ready', (req: Request, res: Response) => {
-      // Check if Discord bot is ready
-      try {
-        const isReady = !!this.discordPlugin;
-        if (isReady) {
-          res.status(200).json({ ready: true, timestamp: new Date().toISOString() });
+  private handleRequest(request: IncomingMessage, response: ServerResponse): void {
+    const url = new URL(`http://localhost${request.url?.startsWith('/') ? request.url : '/'}`);
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      sendJson(response, 404, { error: 'Not found' });
+      return;
+    }
+    switch (url.pathname) {
+      case '/health': {
+        const health = this.getHealthStatus();
+        const status = health.status === 'unhealthy' ? 503 : 200;
+        if (url.searchParams.get('detail') === '0') {
+          response
+            .writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8' })
+            .end(health.status === 'unhealthy' ? 'Unhealthy' : 'OK');
         } else {
-          res.status(503).json({ ready: false, timestamp: new Date().toISOString() });
+          sendJson(response, status, health);
         }
-      } catch (error) {
-        res.status(503).json({ ready: false, error: String(error) });
+        break;
       }
-    });
-  }
-
-  /**
-   * Setup liveness probe
-   */
-  private setupLiveness(): void {
-    this.app.get('/live', (req: Request, res: Response) => {
-      res.status(200).json({ alive: true, timestamp: new Date().toISOString() });
-    });
+      case '/metrics':
+        response
+          .writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' })
+          .end(this.formatMetrics());
+        break;
+      case '/ready': {
+        const ready = this.discordPlugin !== null;
+        sendJson(response, ready ? 200 : 503, { ready, timestamp: new Date().toISOString() });
+        break;
+      }
+      case '/live':
+        sendJson(response, 200, { alive: true, timestamp: new Date().toISOString() });
+        break;
+      default:
+        sendJson(response, 404, { error: 'Not found' });
+    }
   }
 
   /**
@@ -262,7 +230,8 @@ class VoiceServer {
   private getHealthStatus(): HealthCheckResult {
     const uptime = Math.floor((Date.now() - this.startTime) / 1000);
     const memUsage = process.memoryUsage();
-    const memPercent = (memUsage.heapUsed / memUsage.heapTotal) * 100;
+    const memoryLimit = process.constrainedMemory() || os.totalmem();
+    const memPercent = (memUsage.rss / memoryLimit) * 100;
 
     // Simulate CPU usage (in production, use os.cpus() with sampling)
     const cpuPercent = this.estimateCpuUsage();
@@ -270,7 +239,9 @@ class VoiceServer {
     // Determine status based on checks
     let status: 'healthy' | 'degraded' | 'unhealthy' = 'healthy';
 
-    if (memPercent > 80 || cpuPercent > 70) {
+    if (memPercent >= 95) {
+      status = 'unhealthy';
+    } else if (memPercent > 80 || cpuPercent > 70) {
       status = 'degraded';
     }
 
@@ -282,8 +253,8 @@ class VoiceServer {
       timestamp: new Date().toISOString(),
       uptime_seconds: uptime,
       checks: {
-        database: 'ok',
-        discord_api: 'ok',
+        database: 'unknown',
+        discord_api: 'unknown',
         discord_bot: isDiscordConnected ? 'connected' : 'disconnected',
         memory_usage_percent: Math.round(memPercent * 100) / 100,
         cpu_usage_percent: cpuPercent,
@@ -297,7 +268,7 @@ class VoiceServer {
   private estimateCpuUsage(): number {
     const cpus = os.cpus();
     const avgLoad = os.loadavg()[0];
-    const cpuCount = cpus.length;
+    const cpuCount = Math.max(cpus.length, 1);
     return Math.min((avgLoad / cpuCount) * 100, 100);
   }
 
@@ -312,7 +283,7 @@ class VoiceServer {
     output += '# HELP discord_voice_connect_total Discord voice connections\n';
     output += '# TYPE discord_voice_connect_total counter\n';
 
-    const connectionMetrics = this.metricsData.discord_voice_connect_total.getAllMetrics();
+    const connectionMetrics = this.connections.getAllMetrics();
     if (connectionMetrics.size === 0) {
       output += 'discord_voice_connect_total{guild_id="default",status="success"} 0\n';
     } else {
@@ -327,7 +298,7 @@ class VoiceServer {
     output += '# HELP pipeline_active_sessions Active voice sessions\n';
     output += '# TYPE pipeline_active_sessions gauge\n';
 
-    const sessionMetrics = this.metricsData.pipeline_active_sessions.getAllMetrics();
+    const sessionMetrics = this.sessions.getAllMetrics();
     if (sessionMetrics.size === 0) {
       output += 'pipeline_active_sessions{guild_id="default"} 0\n';
     } else {
@@ -342,16 +313,12 @@ class VoiceServer {
     output += '# HELP pipeline_request_duration_seconds Request latency\n';
     output += '# TYPE pipeline_request_duration_seconds histogram\n';
 
-    const phases = ['stt', 'llm', 'tts'];
-    phases.forEach((phase) => {
-      output += `pipeline_request_duration_seconds_bucket{phase="${phase}",le="0.5"} 15\n`;
-      output += `pipeline_request_duration_seconds_bucket{phase="${phase}",le="1.0"} 28\n`;
-      output += `pipeline_request_duration_seconds_bucket{phase="${phase}",le="+Inf"} 30\n`;
-      output += `pipeline_request_duration_seconds_sum{phase="${phase}"} 22.5\n`;
-      output += `pipeline_request_duration_seconds_count{phase="${phase}"} 30\n`;
+    durationBuckets.forEach((limit, index) => {
+      output += `pipeline_request_duration_seconds_bucket{le="${limit}"} ${this.durationCounts[index]}\n`;
     });
-
-    output += '\n';
+    output += `pipeline_request_duration_seconds_bucket{le="+Inf"} ${this.durationCount}\n`;
+    output += `pipeline_request_duration_seconds_sum ${this.durationSum}\n`;
+    output += `pipeline_request_duration_seconds_count ${this.durationCount}\n\n`;
 
     // Process metrics
     const memUsage = process.memoryUsage();
@@ -372,17 +339,22 @@ class VoiceServer {
    */
   updateMetrics(type: 'connection' | 'session' | 'duration', guildId: string, value: number | string): void {
     // Fix 2e: Type value parameter - convert to number if needed
-    const numValue = typeof value === 'string' ? parseFloat(value) : value;
-    
+    const numValue = typeof value === 'string' ? Number(value) : value;
+    if (!Number.isFinite(numValue) || numValue < 0 || (typeof value === 'string' && value.trim() === '')) return;
+
     switch (type) {
       case 'connection':
-        this.metricsData.discord_voice_connect_total.addMetric(guildId, numValue);
+        this.connections.addMetric(guildId, numValue);
         break;
       case 'session':
-        this.metricsData.pipeline_active_sessions.addMetric(guildId, numValue);
+        this.sessions.addMetric(guildId, numValue);
         break;
       case 'duration':
-        this.metricsData.pipeline_request_duration_seconds.addMetric(guildId, numValue);
+        this.durationCount++;
+        this.durationSum += numValue;
+        durationBuckets.forEach((limit, index) => {
+          if (numValue <= limit) this.durationCounts[index]++;
+        });
         break;
       default:
         break;
@@ -393,30 +365,42 @@ class VoiceServer {
    * Start the server
    */
   async start(): Promise<void> {
-    this.setupMiddleware();
-    this.setupHealthCheck();
-    this.setupMetrics();
-    this.setupReadiness();
-    this.setupLiveness();
+    if (this.stopping) await this.stopping;
+    if (this.starting) return this.starting;
+    if (this.server.listening) return undefined;
 
-    return new Promise((resolve) => {
-      createServer(this.app).listen(this.port, () => {
-        console.log(`[${new Date().toISOString()}] Voice server started on port ${this.port}`);
+    this.starting = new Promise<void>((resolve, reject) => {
+      this.server.once('error', reject);
+      this.server.listen(this.port, this.host, () => {
+        this.server.off('error', reject);
+        this.startTime = Date.now();
+        this.connections.start();
+        this.sessions.start();
         resolve();
       });
+    }).finally(() => {
+      this.starting = undefined;
     });
+
+    return this.starting;
   }
 
-  /**
-   * Stop the server and cleanup resources
-   */
   async stop(): Promise<void> {
-    console.log(`[${new Date().toISOString()}] Voice server stopping...`);
-    
-    // Stop metrics cleanup timers
-    this.metricsData.discord_voice_connect_total.stop();
-    this.metricsData.pipeline_active_sessions.stop();
-    this.metricsData.pipeline_request_duration_seconds.stop();
+    if (this.stopping) return this.stopping;
+
+    this.stopping = (async () => {
+      await this.starting?.catch(() => undefined);
+      this.connections.stop();
+      this.sessions.stop();
+      if (this.server.listening) {
+        await new Promise<void>((resolve, reject) => {
+          this.server.close((error) => (error ? reject(error) : resolve()));
+        });
+      }
+    })().finally(() => {
+      this.stopping = undefined;
+    });
+    return this.stopping;
   }
 
   /**
