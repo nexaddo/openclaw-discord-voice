@@ -45,7 +45,7 @@ check_health() {
     
     # Use curl to get HTTP status code only
     local http_code
-    http_code=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout "$timeout" --max-time "$timeout" "$url" 2>&1 || echo "000")
+    http_code=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout "$timeout" --max-time "$timeout" "$url" 2>/dev/null) || http_code=000
     
     # Log the response code
     log_info "HTTP Status Code: $http_code"

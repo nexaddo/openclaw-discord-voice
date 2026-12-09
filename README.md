@@ -42,3 +42,11 @@ See the [implementation plan](docs/implementation-plan.md) for the remaining wor
 ## License
 
 MIT
+
+## Deployment checks
+
+Run `./scripts/deploy.sh staging` to build and smoke-test the image in a temporary local container. The command tags the verified image for the selected environment. It uses port 3000 by default and accepts `DEPLOY_PORT` to change the local port.
+
+Run `./scripts/smoke-test.sh staging https://your-staging-host` to check a running staging service. Staging and production smoke tests require an explicit URL and a ready Discord integration. The local container smoke tests cover the HTTP service while the Discord integration is being wired up.
+
+Copy the applicable `env/*.env.example` to an ignored `env/<environment>.env` and supply settings locally. For an existing Docker deployment, `./scripts/rollback.sh staging` uses the recorded `current` and `previous` image revisions in `.rollback-image`. It verifies the replacement before updating that file. Set `CONTAINER_ENV_FILE` if the deployment uses a different settings file.

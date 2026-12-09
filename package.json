@@ -7,11 +7,11 @@
   "scripts": {
     "lint": "eslint . --ext .ts,.tsx",
     "lint:fix": "eslint . --ext .ts,.tsx --fix",
-    "format": "prettier --write \"**/*.{ts,tsx,json,md}\"",
-    "format:check": "prettier --check \"**/*.{ts,tsx,json,md}\"",
+    "format": "prettier --write \"**/*.{ts,tsx,mts,json,md}\"",
+    "format:check": "prettier --check \"**/*.{ts,tsx,mts,json,md}\"",
     "build": "tsc",
     "test": "vitest run --reporter=verbose --no-coverage --exclude '**/dist/**'",
-    "test:coverage": "vitest run --coverage --exclude '**/dist/**'",
+    "test:coverage": "vitest run --coverage --coverage.thresholds.lines=74 --exclude '**/dist/**'",
     "test:watch": "vitest watch --exclude '**/dist/**'",
     "clean": "rm -rf dist coverage"
   },
