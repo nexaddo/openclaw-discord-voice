@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { joinVoiceChannel, VoiceConnectionStatus } from '@discordjs/voice';
+import { joinVoiceChannel, VoiceConnectionDisconnectReason, VoiceConnectionStatus } from '@discordjs/voice';
 import type { VoiceConnection } from '@discordjs/voice';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
@@ -16,15 +16,17 @@ vi.mock('@discordjs/voice', async (importOriginal) => ({
 }));
 
 class TestVoiceConnection extends EventEmitter {
-  state = { status: VoiceConnectionStatus.Signalling };
+  state: { status: VoiceConnectionStatus; reason?: VoiceConnectionDisconnectReason } = {
+    status: VoiceConnectionStatus.Signalling,
+  };
 
   constructor(readonly joinConfig: Parameters<typeof joinVoiceChannel>[0]) {
     super();
   }
 
-  transition(status: VoiceConnectionStatus): void {
+  transition(status: VoiceConnectionStatus, reason?: VoiceConnectionDisconnectReason): void {
     const previous = this.state;
-    this.state = { status };
+    this.state = { status, reason };
     this.emit('stateChange', previous, this.state);
     this.emit(status, previous, this.state);
   }
@@ -201,9 +203,63 @@ describe('VoiceConnectionManager', () => {
 
     it('cleans up a connection when Discord disconnects it', async () => {
       await manager.connect('guild-123', 'channel-456');
-      connectionCreated.transition(VoiceConnectionStatus.Disconnected);
+      connectionCreated.transition(
+        VoiceConnectionStatus.Disconnected,
+        VoiceConnectionDisconnectReason.AdapterUnavailable,
+      );
       expect(manager.getConnection('guild-123')).toBeNull();
       expect(connectionCreated.state.status).toBe(VoiceConnectionStatus.Destroyed);
+    });
+
+    it('preserves the connection while Discord replaces the voice server', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        manager = new VoiceConnectionManager(mockBotClient, { connectionTimeout: 1000 });
+        const connection = await manager.connect('guild-123', 'channel-456');
+        const disconnected = vi.fn();
+        manager.on('disconnected', disconnected);
+
+        connectionCreated.transition(
+          VoiceConnectionStatus.Disconnected,
+          VoiceConnectionDisconnectReason.EndpointRemoved,
+        );
+        expect(manager.isConnected('guild-123')).toBe(false);
+        expect(manager.getConnection('guild-123')).toBe(connection);
+        await vi.advanceTimersByTimeAsync(500);
+        connectionCreated.transition(VoiceConnectionStatus.Connecting);
+        connectionCreated.transition(VoiceConnectionStatus.Ready);
+        await vi.advanceTimersByTimeAsync(1000);
+
+        expect(manager.getConnection('guild-123')).toBe(connection);
+        expect(manager.isConnected('guild-123')).toBe(true);
+        expect(disconnected).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('cleans up if the replacement voice server never becomes ready', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        manager = new VoiceConnectionManager(mockBotClient, { connectionTimeout: 1000 });
+        await manager.connect('guild-123', 'channel-456');
+        const disconnected = vi.fn();
+        manager.on('disconnected', disconnected);
+
+        connectionCreated.transition(
+          VoiceConnectionStatus.Disconnected,
+          VoiceConnectionDisconnectReason.EndpointRemoved,
+        );
+        await vi.advanceTimersByTimeAsync(500);
+        connectionCreated.transition(VoiceConnectionStatus.Connecting);
+        await vi.advanceTimersByTimeAsync(500);
+
+        expect(manager.getConnection('guild-123')).toBeNull();
+        expect(connectionCreated.state.status).toBe(VoiceConnectionStatus.Destroyed);
+        expect(disconnected).toHaveBeenCalledExactlyOnceWith('guild-123', 'Discord voice server recovery timed out');
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('should store connection metadata correctly', async () => {

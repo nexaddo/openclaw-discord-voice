@@ -4,7 +4,13 @@
  */
 
 import { EventEmitter } from 'node:events';
-import { entersState, getVoiceConnection, joinVoiceChannel, VoiceConnectionStatus } from '@discordjs/voice';
+import {
+  entersState,
+  getVoiceConnection,
+  joinVoiceChannel,
+  VoiceConnectionDisconnectReason,
+  VoiceConnectionStatus,
+} from '@discordjs/voice';
 import type { DiscordGatewayAdapterCreator, VoiceConnection } from '@discordjs/voice';
 import {
   JoinVoiceChannelConfig,
@@ -456,24 +462,48 @@ export class VoiceConnectionManager extends EventEmitter {
   }
 
   private setupConnectionListeners(guildId: string, connection: VoiceConnection, lifecycle: AbortController): void {
-    connection.on('stateChange', (previous, current) => {
-      if (current.status === VoiceConnectionStatus.Destroyed) {
-        lifecycle.abort();
-      }
-      if (this.connections.get(guildId) !== connection || previous.status === current.status) {
-        return;
-      }
+    let recoveryTimeout: NodeJS.Timeout | undefined;
 
-      this.updateConnectionState(guildId, connectionStates[current.status]);
-      if (current.status === VoiceConnectionStatus.Ready) {
-        this.emit('ready', guildId, this.connectionInfo.get(guildId));
-      }
-      if (current.status === VoiceConnectionStatus.Disconnected || current.status === VoiceConnectionStatus.Destroyed) {
+    const endConnection = (reason: string) => {
+      if (this.connections.get(guildId) === connection) {
         try {
-          this.tryEmitDisconnected(guildId, 'Discord voice connection closed');
+          this.tryEmitDisconnected(guildId, reason);
         } finally {
           this.cleanupConnection(guildId, connection);
         }
+      }
+    };
+
+    connection.on('stateChange', (previous, current) => {
+      if (current.status === VoiceConnectionStatus.Ready || current.status === VoiceConnectionStatus.Destroyed) {
+        clearTimeout(recoveryTimeout);
+        recoveryTimeout = undefined;
+      }
+      if (current.status === VoiceConnectionStatus.Destroyed) {
+        lifecycle.abort();
+      }
+      if (this.connections.get(guildId) !== connection) {
+        return;
+      }
+
+      if (previous.status !== current.status) {
+        this.updateConnectionState(guildId, connectionStates[current.status]);
+      }
+
+      if (current.status === VoiceConnectionStatus.Disconnected) {
+        if (current.reason === VoiceConnectionDisconnectReason.EndpointRemoved) {
+          // A replacement voice server can arrive through the same gateway adapter.
+          recoveryTimeout ??= setTimeout(
+            () => endConnection('Discord voice server recovery timed out'),
+            this.options.connectionTimeout,
+          ).unref();
+          return;
+        }
+        endConnection('Discord voice connection closed');
+      } else if (current.status === VoiceConnectionStatus.Destroyed) {
+        endConnection('Discord voice connection closed');
+      } else if (current.status === VoiceConnectionStatus.Ready && previous.status !== current.status) {
+        this.emit('ready', guildId, this.connectionInfo.get(guildId));
       }
     });
 

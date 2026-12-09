@@ -361,7 +361,7 @@ class VoiceServer {
   updateMetrics(type: 'connection' | 'session' | 'duration', guildId: string, value: number | string): void {
     // Fix 2e: Type value parameter - convert to number if needed
     const numValue = typeof value === 'string' ? parseFloat(value) : value;
-    
+
     switch (type) {
       case 'connection':
         this.metricsData.discord_voice_connect_total.addMetric(guildId, numValue);
@@ -400,7 +400,7 @@ class VoiceServer {
    */
   async stop(): Promise<void> {
     console.log(`[${new Date().toISOString()}] Voice server stopping...`);
-    
+
     // Stop metrics cleanup timers
     this.metricsData.discord_voice_connect_total.stop();
     this.metricsData.pipeline_active_sessions.stop();

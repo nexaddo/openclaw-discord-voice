@@ -203,14 +203,14 @@ describe('Fix 1c: Memory Leak Prevention - Metrics Aggregation', () => {
 
       // Simulate concurrent updates
       for (let i = 0; i < 100; i++) {
-        endpoints.forEach(endpoint => {
+        for (const endpoint of endpoints) {
           cache.addMetric(endpoint, Math.random() * 100);
-        });
+        }
       }
 
       // Should have exactly 3 entries
       expect(cache.size()).toBe(3);
-      endpoints.forEach(endpoint => {
+      endpoints.forEach((endpoint) => {
         expect(cache.getMetric(endpoint)).toBeDefined();
       });
     });
@@ -228,10 +228,12 @@ describe('Fix 1c: Memory Leak Prevention - Metrics Aggregation', () => {
     });
 
     it('should keep memory usage below 50MB for 10k requests', () => {
+      const methods = ['GET', 'POST', 'PUT'];
+
       // Simulate 10k requests aggregated to ~100 unique endpoint+method pairs
       for (let i = 0; i < 10000; i++) {
         const endpoint = `endpoint-${i % 100}`;
-        const method = i % 3 === 0 ? 'GET' : i % 3 === 1 ? 'POST' : 'PUT';
+        const method = methods[i % methods.length];
         const key = `${method} ${endpoint}`;
         cache.addMetric(key, Math.random() * 1000);
       }
@@ -368,7 +370,7 @@ describe('Fix 1c: Memory Leak Prevention - Metrics Aggregation', () => {
       const values = [100, 200, 300, 400, 500];
       const endpoint = 'accuracy-test';
 
-      values.forEach(v => cache.addMetric(endpoint, v));
+      values.forEach((v) => cache.addMetric(endpoint, v));
 
       const aggregated = cache.getMetric(endpoint);
       const expected = values.reduce((a, b) => a + b) / values.length; // 300
@@ -404,11 +406,7 @@ describe('Fix 1c: Memory Leak Prevention - Metrics Aggregation', () => {
 
   describe('Endpoint Aggregation', () => {
     it('should aggregate by exact endpoint+method key', () => {
-      const endpoints = [
-        'GET /health',
-        'POST /voice/transcribe',
-        'GET /metrics',
-      ];
+      const endpoints = ['GET /health', 'POST /voice/transcribe', 'GET /metrics'];
 
       endpoints.forEach((endpoint, idx) => {
         cache.addMetric(endpoint, (idx + 1) * 100);
