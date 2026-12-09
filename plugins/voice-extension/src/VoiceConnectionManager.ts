@@ -4,6 +4,8 @@
  */
 
 import { EventEmitter } from 'node:events';
+import { entersState, getVoiceConnection, joinVoiceChannel, VoiceConnectionStatus } from '@discordjs/voice';
+import type { DiscordGatewayAdapterCreator, VoiceConnection } from '@discordjs/voice';
 import {
   JoinVoiceChannelConfig,
   ConnectionStateType,
@@ -14,8 +16,13 @@ import {
   VoiceConnectionManagerOptions,
 } from './types.js';
 
-// Type placeholder for VoiceConnection (from @discordjs/voice)
-type VoiceConnection = any;
+const connectionStates: Record<VoiceConnectionStatus, ConnectionStateType> = {
+  [VoiceConnectionStatus.Signalling]: ConnectionStateType.Signalling,
+  [VoiceConnectionStatus.Connecting]: ConnectionStateType.Connecting,
+  [VoiceConnectionStatus.Ready]: ConnectionStateType.Ready,
+  [VoiceConnectionStatus.Disconnected]: ConnectionStateType.Disconnected,
+  [VoiceConnectionStatus.Destroyed]: ConnectionStateType.Destroyed,
+};
 
 /**
  * Manages voice connections for Discord guilds
@@ -69,11 +76,7 @@ export class VoiceConnectionManager extends EventEmitter {
    */
   private readonly logger: (message: string, data?: any) => void;
 
-  /**
-   * Map of ongoing connection timeouts: guildId -> timeoutId
-   * @private
-   */
-  private readonly connectionTimeouts: Map<string, NodeJS.Timeout> = new Map();
+  private readonly pendingJoins = new Set<string>();
 
   /**
    * Map of state listeners: guildId -> listener functions
@@ -142,95 +145,116 @@ export class VoiceConnectionManager extends EventEmitter {
   ): Promise<VoiceConnection> {
     this.logger('connect() called', { guildId, channelId, config });
 
+    if (this.pendingJoins.has(guildId) || this.connections.has(guildId)) {
+      const error = new VoiceConnectionError(
+        VoiceErrorType.ALREADY_CONNECTED,
+        `Already connected or connecting in guild ${guildId}`,
+        { guildId, channelId },
+      );
+      this.tryEmitError(guildId, error);
+      throw error;
+    }
+
+    this.pendingJoins.add(guildId);
+    let connection: VoiceConnection | undefined;
     try {
-      // Check if already connected to this guild
-      if (this.connections.has(guildId)) {
-        const error = new VoiceConnectionError(
-          VoiceErrorType.ALREADY_CONNECTED,
-          `Already connected to a voice channel in guild ${guildId}`,
-          { guildId, channelId },
-        );
-        this.tryEmitError(guildId, error);
-        throw error;
-      }
-
-      // Validate guild and channel first (before any state updates)
       this.validateGuildAndChannel(guildId, channelId);
-
-      // Check permissions
       if (!(await this.checkPermissions(guildId, channelId))) {
-        const error = new VoiceConnectionError(
-          VoiceErrorType.NO_PERMISSION,
-          `Bot lacks permission to connect to voice channel ${channelId} in guild ${guildId}`,
-          { guildId, channelId },
-        );
-        this.tryEmitError(guildId, error);
-        throw error;
+        throw new VoiceConnectionError(VoiceErrorType.NO_PERMISSION, 'Bot needs Connect and Speak permissions', {
+          guildId,
+          channelId,
+        });
       }
-
-      // Check if manager was destroyed during async permission check
       if (this.destroyed) {
-        const error = new VoiceConnectionError(
-          VoiceErrorType.INVALID_STATE,
-          'Manager was destroyed during connection setup',
-          { guildId, channelId },
-        );
-        this.tryEmitError(guildId, error);
-        throw error;
+        throw new VoiceConnectionError(VoiceErrorType.INVALID_STATE, 'Voice connection manager was destroyed', {
+          guildId,
+          channelId,
+        });
       }
 
-      // Create connection info BEFORE state updates (so updateConnectionState has data to work with)
+      const adapterCreator: DiscordGatewayAdapterCreator | undefined =
+        this.botClient.guilds.cache.get(guildId)?.voiceAdapterCreator;
+      if (typeof adapterCreator !== 'function') {
+        throw new VoiceConnectionError(VoiceErrorType.ADAPTER_CREATION_FAILED, 'Discord voice adapter is unavailable', {
+          guildId,
+          channelId,
+        });
+      }
+      const group = config?.group ?? 'default';
+      if (getVoiceConnection(guildId, group)) {
+        throw new VoiceConnectionError(VoiceErrorType.ALREADY_CONNECTED, 'A Discord voice connection already exists', {
+          guildId,
+          channelId,
+        });
+      }
+
+      connection = joinVoiceChannel({
+        guildId,
+        channelId,
+        adapterCreator,
+        group,
+        selfMute: config?.selfMute ?? false,
+        selfDeaf: config?.selfDeaf ?? false,
+        daveEncryption: this.options.daveEncryption,
+      });
+      this.connections.set(guildId, connection);
+      if (connection.state.status === VoiceConnectionStatus.Disconnected) {
+        throw new VoiceConnectionError(VoiceErrorType.ADAPTER_CREATION_FAILED, 'Discord gateway declined the join', {
+          guildId,
+          channelId,
+        });
+      }
+
       const now = Date.now();
-      const info: VoiceConnectionInfo = {
+      this.connectionInfo.set(guildId, {
         guildId,
         channelId,
         userId: this.botClient.user?.id || 'bot-user-id',
-        state: {
-          status: ConnectionStateType.Signalling,
-          timestamp: now,
-          reason: 'Starting connection',
-        },
+        state: { status: connectionStates[connection.state.status], timestamp: now },
         createdAt: now,
         lastStatusChange: now,
         rejoinAttempts: 0,
-      };
-      this.connectionInfo.set(guildId, info);
+      });
 
-      // Update state to Signalling
-      this.updateConnectionState(guildId, ConnectionStateType.Signalling, 'Starting connection');
+      const lifecycle = new AbortController();
+      this.setupConnectionListeners(guildId, connection, lifecycle);
+      this.updateConnectionState(guildId, connectionStates[connection.state.status]);
+      const timeout = AbortSignal.timeout(this.options.connectionTimeout);
 
-      // Update state to Connecting
-      this.updateConnectionState(guildId, ConnectionStateType.Connecting, 'Creating voice connection');
-
-      // Create a mock connection for testing (in real implementation would use @discordjs/voice)
-      const connection = this.createMockConnection(guildId, channelId, config);
-
-      // Store connection
-      this.connections.set(guildId, connection);
-
-      // Setup event listeners
-      this.setupConnectionListeners(guildId, connection);
-
-      // Wait for connection with timeout
-      return await this.waitForConnection(guildId, connection);
-    } catch (error: any) {
-      this.logger('connect() error', { guildId, error: error.message });
-
-      // Clean up on error
-      this.cleanupConnection(guildId);
-
-      if (error instanceof VoiceConnectionError) {
-        throw error;
+      try {
+        await entersState(connection, VoiceConnectionStatus.Ready, AbortSignal.any([lifecycle.signal, timeout]));
+      } catch (error) {
+        const type = timeout.aborted ? VoiceErrorType.CONNECTION_TIMEOUT : VoiceErrorType.INVALID_STATE;
+        throw new VoiceConnectionError(type, `Discord voice connection did not become ready in guild ${guildId}`, {
+          guildId,
+          channelId,
+          originalError: error instanceof Error ? error : undefined,
+        });
       }
 
-      // Wrap unexpected errors
-      const wrappedError = new VoiceConnectionError(
-        VoiceErrorType.DISCORD_API_ERROR,
-        `Failed to connect to voice channel: ${error.message}`,
-        { guildId, channelId, originalError: error },
-      );
-      this.emit('error', guildId, wrappedError);
-      throw wrappedError;
+      if (this.connections.get(guildId) !== connection) {
+        throw new VoiceConnectionError(VoiceErrorType.INVALID_STATE, 'Discord voice connection was closed', {
+          guildId,
+          channelId,
+        });
+      }
+      return connection;
+    } catch (error) {
+      if (connection && this.connections.get(guildId) === connection) {
+        this.cleanupConnection(guildId, connection);
+      }
+      const voiceError =
+        error instanceof VoiceConnectionError
+          ? error
+          : new VoiceConnectionError(VoiceErrorType.DISCORD_API_ERROR, 'Failed to open Discord voice connection', {
+              guildId,
+              channelId,
+              originalError: error instanceof Error ? error : undefined,
+            });
+      this.tryEmitError(guildId, voiceError);
+      throw voiceError;
+    } finally {
+      this.pendingJoins.delete(guildId);
     }
   }
 
@@ -246,35 +270,18 @@ export class VoiceConnectionManager extends EventEmitter {
   async disconnect(guildId: string): Promise<void> {
     this.logger('disconnect() called', { guildId });
 
-    if (!this.connections.has(guildId)) {
-      const error = new VoiceConnectionError(VoiceErrorType.INVALID_GUILD, `No connection found for guild ${guildId}`, {
+    const connection = this.connections.get(guildId);
+    if (!connection) {
+      throw new VoiceConnectionError(VoiceErrorType.INVALID_GUILD, `No connection found for guild ${guildId}`, {
         guildId,
       });
-      throw error;
     }
 
     try {
-      const connection = this.connections.get(guildId);
-
-      if (connection) {
-        // Disconnect the voice connection
-        connection.destroy();
-      }
-
-      // Update state
-      this.updateConnectionState(guildId, ConnectionStateType.Disconnected, 'Disconnected');
-
-      // Emit event
+      this.updateConnectionState(guildId, ConnectionStateType.Disconnected, 'User initiated disconnect');
       this.tryEmitDisconnected(guildId, 'User initiated disconnect');
-
-      // Clean up
-      this.cleanupConnection(guildId);
-
-      this.logger('disconnect() completed', { guildId });
-    } catch (error: any) {
-      this.logger('disconnect() error', { guildId, error: error.message });
-      this.cleanupConnection(guildId);
-      throw error;
+    } finally {
+      this.cleanupConnection(guildId, connection);
     }
   }
 
@@ -323,7 +330,7 @@ export class VoiceConnectionManager extends EventEmitter {
    * @returns boolean
    */
   isConnected(guildId: string): boolean {
-    return this.connections.has(guildId);
+    return this.connections.get(guildId)?.state.status === VoiceConnectionStatus.Ready;
   }
 
   /**
@@ -419,12 +426,6 @@ export class VoiceConnectionManager extends EventEmitter {
     // Disconnect all connections
     await this.disconnectAll();
 
-    // Clear all timeouts
-    for (const timeout of this.connectionTimeouts.values()) {
-      clearTimeout(timeout);
-    }
-    this.connectionTimeouts.clear();
-
     // Remove all listeners
     this.stateListeners.clear();
     this.removeAllListeners();
@@ -454,68 +455,40 @@ export class VoiceConnectionManager extends EventEmitter {
     };
   }
 
-  /**
-   * Creates a mock connection for testing
-   * NOTE: This is a simplified mock for Phase 2 testing. Phase 3 will use real
-   * @discordjs/voice VoiceConnection instances. The mock includes:
-   * - joinConfig: Configuration for joining the voice channel
-   * - state: Connection state with status code
-   * - destroy: Cleanup method
-   * - subscribe/unsubscribe: Audio stream handling
-   * - Event emitter methods for compatibility
-   * Real @discordjs/voice features not yet implemented:
-   * - Actual audio streaming
-   * - Real Discord voice protocol
-   * - State machine with proper event flow
-   * @private
-   */
-  private createMockConnection(
-    guildId: string,
-    channelId: string,
-    config?: Partial<JoinVoiceChannelConfig>,
-  ): VoiceConnection {
-    // Return a mock VoiceConnection object that partially matches @discordjs/voice API
-    return {
-      // Configuration for the connection
-      joinConfig: {
-        guildId,
-        channelId,
-        selfMute: config?.selfMute ?? true,
-        selfDeaf: config?.selfDeaf ?? true,
-      },
-      // Voice state (status: 0 = idle/disconnected, 1 = connecting, 2 = connected)
-      state: { status: 0 },
-      status: 0,
-      // Core connection methods
-      destroy: () => {
-        // In real implementation, would clean up resources
-      },
-      // Audio streaming interface
-      subscribe: (transform: any) => ({
-        unsubscribe: () => {},
-      }),
-      // Event emitter interface
-      on: (event: string, listener: any) => ({}) as any,
-      once: (event: string, listener: any) => ({}) as any,
-      emit: (event: string, ...args: any[]) => true,
-      removeListener: (event: string, listener: any) => ({}) as any,
-      removeAllListeners: (event?: string) => ({}) as any,
-      // Playback control (not implemented in Phase 2)
-      play: () => ({}),
-      pause: () => true,
-      resume: () => true,
-    } as any as VoiceConnection;
-  }
+  private setupConnectionListeners(guildId: string, connection: VoiceConnection, lifecycle: AbortController): void {
+    connection.on('stateChange', (previous, current) => {
+      if (current.status === VoiceConnectionStatus.Destroyed) {
+        lifecycle.abort();
+      }
+      if (this.connections.get(guildId) !== connection || previous.status === current.status) {
+        return;
+      }
 
-  /**
-   * Sets up event listeners on a voice connection
-   * @private
-   */
-  private setupConnectionListeners(guildId: string, connection: VoiceConnection): void {
-    this.logger('setupConnectionListeners()', { guildId });
+      this.updateConnectionState(guildId, connectionStates[current.status]);
+      if (current.status === VoiceConnectionStatus.Ready) {
+        this.emit('ready', guildId, this.connectionInfo.get(guildId));
+      }
+      if (current.status === VoiceConnectionStatus.Disconnected || current.status === VoiceConnectionStatus.Destroyed) {
+        try {
+          this.tryEmitDisconnected(guildId, 'Discord voice connection closed');
+        } finally {
+          this.cleanupConnection(guildId, connection);
+        }
+      }
+    });
 
-    // In a real implementation, would subscribe to connection state changes
-    // For now, we simulate it in waitForConnection
+    connection.on('error', (error) => {
+      if (this.connections.get(guildId) === connection) {
+        this.tryEmitError(
+          guildId,
+          new VoiceConnectionError(VoiceErrorType.DISCORD_API_ERROR, error.message, {
+            guildId,
+            channelId: connection.joinConfig.channelId ?? undefined,
+            originalError: error,
+          }),
+        );
+      }
+    });
   }
 
   /**
@@ -579,26 +552,24 @@ export class VoiceConnectionManager extends EventEmitter {
    * @private
    */
   private validateGuildAndChannel(guildId: string, channelId: string): void {
-    const guild = this.botClient.guilds?.get?.(guildId);
+    const guild = this.botClient.guilds?.cache?.get(guildId);
 
     if (!guild) {
       const error = new VoiceConnectionError(VoiceErrorType.INVALID_GUILD, `Guild ${guildId} not found`, {
         guildId,
         channelId,
       });
-      this.tryEmitError(guildId, error);
       throw error;
     }
 
     const channel = guild.channels?.cache?.get?.(channelId);
 
-    if (!channel) {
+    if (!channel?.isVoiceBased?.()) {
       const error = new VoiceConnectionError(
         VoiceErrorType.INVALID_CHANNEL,
         `Channel ${channelId} not found in guild ${guildId}`,
         { guildId, channelId },
       );
-      this.tryEmitError(guildId, error);
       throw error;
     }
   }
@@ -631,7 +602,7 @@ export class VoiceConnectionManager extends EventEmitter {
    */
   private async checkPermissions(guildId: string, channelId: string): Promise<boolean> {
     try {
-      const guild = this.botClient.guilds?.get?.(guildId);
+      const guild = this.botClient.guilds?.cache?.get(guildId);
       if (!guild) {
         this.logger('checkPermissions() - guild not found', { guildId, channelId });
         return false;
@@ -661,8 +632,8 @@ export class VoiceConnectionManager extends EventEmitter {
           }
 
           // Check for both CONNECT and SPEAK permissions
-          const hasConnect = permissions.has('CONNECT');
-          const hasSpeak = permissions.has('SPEAK');
+          const hasConnect = permissions.has('Connect');
+          const hasSpeak = permissions.has('Speak');
 
           if (!hasConnect) {
             this.logger('checkPermissions() - missing CONNECT permission', { guildId, channelId });
@@ -698,64 +669,12 @@ export class VoiceConnectionManager extends EventEmitter {
    * Cleans up connection resources
    * @private
    */
-  private cleanupConnection(guildId: string): void {
-    this.logger('cleanupConnection()', { guildId });
-
-    // Remove timeout
-    const timeout = this.connectionTimeouts.get(guildId);
-    if (timeout) {
-      clearTimeout(timeout);
-      this.connectionTimeouts.delete(guildId);
-    }
-
-    // Remove from maps
+  private cleanupConnection(guildId: string, connection: VoiceConnection): void {
     this.connections.delete(guildId);
     this.connectionInfo.delete(guildId);
     this.stateListeners.delete(guildId);
-  }
-
-  /**
-   * Waits for connection to be ready with timeout
-   * @private
-   */
-  private waitForConnection(guildId: string, connection: VoiceConnection): Promise<VoiceConnection> {
-    return new Promise((resolve, reject) => {
-      // Set timeout
-      const timeoutId = setTimeout(() => {
-        const error = new VoiceConnectionError(
-          VoiceErrorType.CONNECTION_TIMEOUT,
-          `Connection to voice channel in guild ${guildId} timed out after ${this.options.connectionTimeout}ms`,
-          { guildId },
-        );
-        this.emit('error', guildId, error);
-        this.cleanupConnection(guildId);
-        reject(error);
-      }, this.options.connectionTimeout);
-
-      this.connectionTimeouts.set(guildId, timeoutId);
-
-      // In a real implementation would wait for connection ready event
-      // For testing, we simulate delayed connection to allow initial state check
-      setTimeout(() => {
-        const info = this.connectionInfo.get(guildId);
-        if (info && !this.connectionTimeouts.has(guildId)) {
-          return; // Already cleaned up
-        }
-
-        // Update to Ready state
-        this.updateConnectionState(guildId, ConnectionStateType.Ready, 'Voice connection ready');
-
-        // Emit ready event
-        if (info) {
-          this.emit('ready', guildId, info);
-        }
-
-        // Clear timeout
-        clearTimeout(timeoutId);
-        this.connectionTimeouts.delete(guildId);
-
-        resolve(connection);
-      }, 5); // Small delay to allow state checks
-    });
+    if (connection.state.status !== VoiceConnectionStatus.Destroyed) {
+      connection.destroy();
+    }
   }
 }

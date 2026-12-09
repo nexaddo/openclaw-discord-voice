@@ -1,3 +1,6 @@
+import { EventEmitter } from 'node:events';
+import { joinVoiceChannel, VoiceConnectionStatus } from '@discordjs/voice';
+import type { VoiceConnection } from '@discordjs/voice';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   VoiceConnectionManager,
@@ -7,6 +10,30 @@ import {
   VoiceConnectionError,
 } from '../src/index';
 
+vi.mock('@discordjs/voice', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@discordjs/voice')>()),
+  joinVoiceChannel: vi.fn(),
+}));
+
+class TestVoiceConnection extends EventEmitter {
+  state = { status: VoiceConnectionStatus.Signalling };
+
+  constructor(readonly joinConfig: Parameters<typeof joinVoiceChannel>[0]) {
+    super();
+  }
+
+  transition(status: VoiceConnectionStatus): void {
+    const previous = this.state;
+    this.state = { status };
+    this.emit('stateChange', previous, this.state);
+    this.emit(status, previous, this.state);
+  }
+
+  destroy(): void {
+    this.transition(VoiceConnectionStatus.Destroyed);
+  }
+}
+
 // ============================================================================
 // UNIT TESTS: VoiceConnectionManager
 // ============================================================================
@@ -14,10 +41,21 @@ import {
 describe('VoiceConnectionManager', () => {
   let manager: VoiceConnectionManager;
   let mockBotClient: any;
+  let connectionCreated: TestVoiceConnection;
 
   beforeEach(() => {
     // Setup mock Discord bot client
     mockBotClient = createMockBotClient();
+    vi.mocked(joinVoiceChannel)
+      .mockReset()
+      .mockImplementation((options) => {
+        const connection = new TestVoiceConnection(options);
+        connectionCreated = connection;
+        if (options.guildId !== 'guild-slow') {
+          queueMicrotask(() => connection.transition(VoiceConnectionStatus.Ready));
+        }
+        return connection as unknown as VoiceConnection;
+      });
   });
 
   afterEach(async () => {
@@ -88,6 +126,84 @@ describe('VoiceConnectionManager', () => {
       expect(connection).toBeDefined();
       expect(manager.isConnected(guildId)).toBe(true);
       expect(manager.getConnection(guildId)).toBe(connection);
+    });
+
+    it('uses the guild gateway adapter and waits for its real voice state', async () => {
+      const connected = manager.connect('guild-slow', 'channel-456');
+      await vi.waitFor(() => expect(joinVoiceChannel).toHaveBeenCalledOnce());
+      expect(joinVoiceChannel).toHaveBeenCalledWith(
+        expect.objectContaining({
+          adapterCreator: mockBotClient.guilds.cache.get('guild-slow').voiceAdapterCreator,
+          guildId: 'guild-slow',
+          channelId: 'channel-456',
+          selfMute: false,
+          selfDeaf: false,
+          daveEncryption: true,
+        }),
+      );
+      expect(manager.isConnected('guild-slow')).toBe(false);
+      connectionCreated.transition(VoiceConnectionStatus.Ready);
+      await expect(connected).resolves.toBe(connectionCreated);
+      expect(manager.isConnected('guild-slow')).toBe(true);
+    });
+
+    it('sends Discord gateway join and leave payloads through the real voice library', async () => {
+      const voice = await vi.importActual<typeof import('@discordjs/voice')>('@discordjs/voice');
+      vi.mocked(joinVoiceChannel).mockImplementationOnce(voice.joinVoiceChannel);
+      const guild = mockBotClient.guilds.cache.get('guild-123');
+      const sendPayload = vi.fn(() => true);
+      const destroyAdapter = vi.fn();
+      guild.voiceAdapterCreator.mockReturnValue({ sendPayload, destroy: destroyAdapter });
+
+      const connected = manager.connect('guild-123', 'channel-456');
+      const result = expect(connected).rejects.toMatchObject({ type: VoiceErrorType.INVALID_STATE });
+      await vi.waitFor(() =>
+        expect(sendPayload).toHaveBeenCalledWith({
+          op: 4,
+          d: { guild_id: 'guild-123', channel_id: 'channel-456', self_mute: false, self_deaf: false },
+        }),
+      );
+      await manager.disconnect('guild-123');
+      await result;
+
+      expect(sendPayload).toHaveBeenLastCalledWith({ op: 4, d: expect.objectContaining({ channel_id: null }) });
+      expect(destroyAdapter).toHaveBeenCalledOnce();
+      expect(voice.getVoiceConnection('guild-123')).toBeUndefined();
+    });
+
+    it('keeps a pending connection intact when a second join races it', async () => {
+      const connected = manager.connect('guild-slow', 'channel-456');
+      await expect(manager.connect('guild-slow', 'channel-456')).rejects.toMatchObject({
+        type: VoiceErrorType.ALREADY_CONNECTED,
+      });
+      await vi.waitFor(() => expect(joinVoiceChannel).toHaveBeenCalledOnce());
+      connectionCreated.transition(VoiceConnectionStatus.Ready);
+      await expect(connected).resolves.toBe(connectionCreated);
+    });
+
+    it('destroys the connection when waiting for readiness times out', async () => {
+      manager = new VoiceConnectionManager(mockBotClient, { connectionTimeout: 25 });
+      await expect(manager.connect('guild-slow', 'channel-456')).rejects.toMatchObject({
+        type: VoiceErrorType.CONNECTION_TIMEOUT,
+      });
+      expect(connectionCreated.state.status).toBe(VoiceConnectionStatus.Destroyed);
+      expect(manager.getConnection('guild-slow')).toBeNull();
+    });
+
+    it('cancels a join if the manager disconnects before Discord is ready', async () => {
+      const connected = manager.connect('guild-slow', 'channel-456');
+      const result = expect(connected).rejects.toMatchObject({ type: VoiceErrorType.INVALID_STATE });
+      await vi.waitFor(() => expect(joinVoiceChannel).toHaveBeenCalledOnce());
+      await manager.disconnect('guild-slow');
+      await result;
+      expect(connectionCreated.state.status).toBe(VoiceConnectionStatus.Destroyed);
+    });
+
+    it('cleans up a connection when Discord disconnects it', async () => {
+      await manager.connect('guild-123', 'channel-456');
+      connectionCreated.transition(VoiceConnectionStatus.Disconnected);
+      expect(manager.getConnection('guild-123')).toBeNull();
+      expect(connectionCreated.state.status).toBe(VoiceConnectionStatus.Destroyed);
     });
 
     it('should store connection metadata correctly', async () => {
@@ -737,15 +853,17 @@ describe('VoiceConnectionManager', () => {
  */
 function createMockBotClient(): any {
   return {
-    guilds: new Map([
-      ['guild-123', createMockGuild('guild-123', ['channel-456', 'channel-789'], true)],
-      ['guild-no-perms', createMockGuild('guild-no-perms', ['channel-456'], false)],
-      ['guild-error', createMockGuild('guild-error', [], true)],
-      ['guild-net-error', createMockGuild('guild-net-error', [], true)],
-      ['guild-1', createMockGuild('guild-1', ['channel-1'], true)],
-      ['guild-2', createMockGuild('guild-2', ['channel-2'], true)],
-      ['guild-slow', createMockGuild('guild-slow', ['channel-456'], true)],
-    ]),
+    guilds: {
+      cache: new Map([
+        ['guild-123', createMockGuild('guild-123', ['channel-456', 'channel-789'], true)],
+        ['guild-no-perms', createMockGuild('guild-no-perms', ['channel-456'], false)],
+        ['guild-error', createMockGuild('guild-error', [], true)],
+        ['guild-net-error', createMockGuild('guild-net-error', [], true)],
+        ['guild-1', createMockGuild('guild-1', ['channel-1'], true)],
+        ['guild-2', createMockGuild('guild-2', ['channel-2'], true)],
+        ['guild-slow', createMockGuild('guild-slow', ['channel-456'], true)],
+      ]),
+    },
     user: {
       id: 'bot-user-id',
     },
@@ -764,6 +882,7 @@ function createMockBotClient(): any {
 function createMockGuild(guildId: string, channelIds: string[], hasPermissions: boolean = true): any {
   return {
     id: guildId,
+    voiceAdapterCreator: vi.fn(),
     channels: {
       cache: new Map(channelIds.map((id) => [id, createMockVoiceChannel(id, guildId, hasPermissions)])),
       fetch: vi.fn((id) => {
@@ -790,7 +909,7 @@ function createMockVoiceChannel(channelId: string, guildId: string, hasPermissio
   return {
     id: channelId,
     type: 'GUILD_VOICE',
-    isVoice: vi.fn(() => true),
+    isVoiceBased: vi.fn(() => true),
     guild: {
       id: guildId,
     },
@@ -802,7 +921,7 @@ function createMockVoiceChannel(channelId: string, guildId: string, hasPermissio
       return {
         has: vi.fn((permission: string) => {
           // Check both CONNECT and SPEAK permissions
-          if (permission === 'CONNECT' || permission === 'SPEAK') {
+          if (permission === 'Connect' || permission === 'Speak') {
             return hasPermissions;
           }
           return false;
